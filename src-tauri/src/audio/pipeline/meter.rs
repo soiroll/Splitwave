@@ -323,6 +323,53 @@ pub(super) fn spawn_xrun_thread(
     }
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeTick<'a> {
+    node_id: &'a str,
+    channels: usize,
+    data: ScopeChannels<'a>,
+    sample_rate: u32,
+    start_frame: u64,
+    session: u64,
+    base_frames: u64,
+}
+
+/// Serialize channel-major arrays straight from the interleaved snapshot.
+#[derive(Clone)]
+struct ScopeChannels<'a> {
+    samples: &'a [f32],
+    channels: usize,
+}
+
+impl serde::Serialize for ScopeChannels<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+
+        let mut data = serializer.serialize_seq(Some(self.channels))?;
+        for channel in 0..self.channels {
+            data.serialize_element(&ChannelSamples {
+                samples: &self.samples[channel..],
+                stride: self.channels,
+            })?;
+        }
+        data.end()
+    }
+}
+
+struct ChannelSamples<'a> {
+    samples: &'a [f32],
+    stride: usize,
+}
+
+impl serde::Serialize for ChannelSamples<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Preserve the f64 representation previously produced by json!().
+        let samples = self.samples.iter().step_by(self.stride);
+        serializer.collect_seq(samples.map(|&x| f64::from(x)))
+    }
+}
+
 pub(super) struct MeterTickThread {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -409,26 +456,21 @@ pub(super) fn spawn_meter_thread(
 
                     // Scopes emit a delta since the last tick (waveform / recording)
                     let (start, ch) = s.drain_into(&mut interleaved);
-                    let frames = interleaved.len() / ch;
-                    if frames == 0 {
+                    if interleaved.is_empty() {
                         continue;
                     }
-                    let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(frames); ch];
-                    for f in 0..frames {
-                        let base = f * ch;
-                        for c in 0..ch {
-                            chans[c].push(interleaved[base + c]);
-                        }
-                    }
-                    let payload = json!({
-                        "nodeId": s.node_id,
-                        "channels": ch,
-                        "data": chans,
-                        "sampleRate": s.sample_rate,
-                        "startFrame": start,
-                        "session": s.session,
-                        "baseFrames": s.base_frames,
-                    });
+                    let payload = ScopeTick {
+                        node_id: &s.node_id,
+                        channels: ch,
+                        data: ScopeChannels {
+                            samples: &interleaved,
+                            channels: ch,
+                        },
+                        sample_rate: s.sample_rate,
+                        start_frame: start,
+                        session: s.session,
+                        base_frames: s.base_frames,
+                    };
                     let _ = app.emit(SCOPE_EVENT, payload);
                 }
             }
@@ -437,5 +479,31 @@ pub(super) fn spawn_meter_thread(
     MeterTickThread {
         stop,
         join: Some(join),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_event_matches_channel_major_json() {
+        let tick = ScopeTick {
+            node_id: "scope",
+            channels: 2,
+            data: ScopeChannels {
+                samples: &[0.1, -0.2, 0.3, f32::NAN],
+                channels: 2,
+            },
+            sample_rate: 48000,
+            start_frame: 13,
+            session: 2,
+            base_frames: 7,
+        };
+        let expected = json!({
+            "nodeId": "scope", "channels": 2, "data": [[0.1_f32, 0.3_f32], [-0.2_f32, null]],
+            "sampleRate": 48000, "startFrame": 13, "session": 2, "baseFrames": 7,
+        });
+        assert_eq!(serde_json::to_value(tick).unwrap(), expected);
     }
 }
