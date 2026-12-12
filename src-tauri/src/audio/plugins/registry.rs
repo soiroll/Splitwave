@@ -9,6 +9,7 @@
 //! no longer runs -- impossible rather than merely unlikely.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "macos")]
@@ -16,7 +17,30 @@ use super::au_host::AuHost;
 use super::clap_registry::ClapHost;
 use super::host_api::{ActivateRequest, HostedNode, PluginHost};
 use super::vst3_registry::Vst3Host;
-use super::PluginFormat;
+use super::{clap_backend::ClapBackend, vst3_backend::Vst3Backend, PluginBackend, PluginFormat};
+
+fn check_plugin_path(format: PluginFormat, path: &Path) -> Result<(), String> {
+    let backend: &dyn PluginBackend = match format {
+        PluginFormat::Clap => &ClapBackend,
+        PluginFormat::Vst3 => &Vst3Backend,
+        PluginFormat::Au if cfg!(target_os = "macos") => return Ok(()),
+        PluginFormat::Au => return Err("Audio Unit plugins are only supported on macOS".into()),
+    };
+    if !path.is_absolute() {
+        return Err("Plugin path must be absolute".into());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("Resolve plugin path: {e}"))?;
+    if canonical.extension().and_then(|e| e.to_str()) == Some(backend.extension())
+        && backend.search_dirs().into_iter().any(|dir| {
+            dir.is_absolute() && dir.canonicalize().is_ok_and(|dir| canonical.starts_with(dir))
+        })
+    {
+        return Ok(());
+    }
+    Err("Plugin must be installed in a configured directory for its format".into())
+}
 
 fn host_for(format: PluginFormat) -> &'static dyn PluginHost {
     match format {
@@ -53,6 +77,7 @@ pub fn for_node(node_id: &str) -> Option<&'static dyn PluginHost> {
 /// Instantiates through the format's host, taking ownership of the node away
 /// from whichever host held it before.
 pub fn activate(format: PluginFormat, req: ActivateRequest<'_>) -> Result<HostedNode, String> {
+    check_plugin_path(format, Path::new(req.path))?;
     let node_id = req.node_id.to_string();
     let primary = req.primary;
 
