@@ -18,7 +18,7 @@ fn default_sample_rate() -> u32 {
 }
 
 // Bump with any driver bundle change; keep in sync with Info.plist CFBundleVersion.
-pub const DRIVER_VERSION: u32 = 5;
+pub const DRIVER_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

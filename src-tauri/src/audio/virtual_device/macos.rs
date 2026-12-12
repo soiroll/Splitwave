@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -95,7 +96,31 @@ pub fn apply_virtual_devices(devices: Vec<VirtualDeviceConfig>) -> Result<(), St
         return Err("virtual driver needs an update".into());
     }
 
-    let tmp = write_temp_plist(&build_plist(&devices))?;
+    if devices.len() > 32 {
+        return Err("at most 32 virtual devices are supported".into());
+    }
+    let total_channels: u32 = devices.iter().map(|device| device.channels.clamp(1, 256)).sum();
+    if total_channels > 512 {
+        return Err("at most 512 channels across virtual devices are supported".into());
+    }
+    let mut ids = HashSet::new();
+    for device in &devices {
+        if !ids.insert(&device.id) {
+            return Err("virtual device IDs must be unique".into());
+        }
+        for field in [&device.id, &device.name] {
+            if field.is_empty() || field.encode_utf16().count() > 256 ||
+                field.chars().any(|c| c < ' ' && !matches!(c, '\t' | '\r' | '\n'))
+            {
+                return Err("invalid virtual device ID or name".into());
+            }
+        }
+    }
+    let plist = build_plist(&devices);
+    if plist.len() > 128 * 1024 {
+        return Err("virtual device configuration exceeds 128 KiB".into());
+    }
+    let tmp = write_temp_plist(&plist)?;
     std::fs::rename(&tmp.0, CONFIG_PATH).map_err(|e| format!("write device config: {e}"))?;
 
     info!(count = devices.len(), "virtual devices applied");

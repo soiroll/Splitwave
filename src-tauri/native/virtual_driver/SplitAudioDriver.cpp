@@ -7,12 +7,16 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -79,63 +83,76 @@ public:
 struct DeviceConfig { std::string id; std::string name; uint32_t channels; uint32_t sampleRate; };
 
 static std::string CFStr(CFStringRef s) {
-    if (!s) return {};
-    if (const char* c = CFStringGetCStringPtr(s, kCFStringEncodingUTF8)) return c;
-    CFIndex len = CFStringGetLength(s) * 4 + 1;
+    if (!s || CFGetTypeID(s) != CFStringGetTypeID() || CFStringGetLength(s) > 256) return {};
+    const CFIndex len = CFStringGetLength(s) * 4 + 1;
     std::string out(len, '\0');
-    CFStringGetCString(s, out.data(), len, kCFStringEncodingUTF8);
+    if (!CFStringGetCString(s, out.data(), len, kCFStringEncodingUTF8)) return {};
     out.resize(strlen(out.c_str()));
     return out;
 }
 
-static std::vector<DeviceConfig> ReadConfig() {
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
-        nullptr, (const UInt8*)kConfigPath, strlen(kConfigPath), false);
-    if (!url) return {};
-
-    CFReadStreamRef stream = CFReadStreamCreateWithFile(nullptr, url);
-    CFRelease(url);
-    if (!stream || !CFReadStreamOpen(stream)) {
-        if (stream) CFRelease(stream);
+static std::optional<std::vector<DeviceConfig>> ReadConfig() {
+    const int fd = open(kConfigPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat st;
+    constexpr off_t maxBytes = 128 * 1024;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > maxBytes) {
+        close(fd);
         return {};
     }
 
-    CFErrorRef err = nullptr;
-    CFPropertyListRef plist = CFPropertyListCreateWithStream(
-        nullptr, stream, 0, kCFPropertyListImmutable, nullptr, &err);
-    CFReadStreamClose(stream);
-    CFRelease(stream);
-    if (err) CFRelease(err);
-
-    if (!plist || CFGetTypeID(plist) != CFArrayGetTypeID()) {
-        if (plist) CFRelease(plist);
-        return {};
+    std::vector<UInt8> bytes(static_cast<size_t>(st.st_size));
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto n = read(fd, bytes.data() + offset, bytes.size() - offset);
+        if (n <= 0) break;
+        offset += static_cast<size_t>(n);
     }
+    UInt8 extra;
+    const auto trailing = read(fd, &extra, 1);
+    close(fd);
+    if (offset != bytes.size() || trailing != 0) return {};
+
+    const auto data = CFDataCreate(nullptr, bytes.data(), bytes.size());
+    if (!data) return {};
+    const auto plist = CFPropertyListCreateWithData(nullptr, data, kCFPropertyListImmutable, nullptr, nullptr);
+    CFRelease(data);
+    if (!plist) return {};
+    std::unique_ptr<const void, decltype(&CFRelease)> owned(plist, &CFRelease);
+
+    if (CFGetTypeID(plist) != CFArrayGetTypeID()) return {};
 
     std::vector<DeviceConfig> out;
     CFArrayRef arr = (CFArrayRef)plist;
+    if (CFArrayGetCount(arr) > 32) return {};
+    std::set<std::string> ids;
+    uint32_t totalChannels = 0;
     for (CFIndex i = 0; i < CFArrayGetCount(arr); ++i) {
         CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
-        if (CFGetTypeID(d) != CFDictionaryGetTypeID()) continue;
+        if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) return {};
         std::string id   = CFStr((CFStringRef)CFDictionaryGetValue(d, CFSTR("id")));
         std::string name = CFStr((CFStringRef)CFDictionaryGetValue(d, CFSTR("name")));
         uint32_t channels = 2;
         CFNumberRef ch = (CFNumberRef)CFDictionaryGetValue(d, CFSTR("channels"));
-        if (ch && CFGetTypeID(ch) == CFNumberGetTypeID()) {
-            int v = 0;
-            CFNumberGetValue(ch, kCFNumberIntType, &v);
-            if (v >= 1 && v <= 256) channels = (uint32_t)v;
+        if (ch) {
+            int64_t v = 0;
+            if (CFGetTypeID(ch) != CFNumberGetTypeID() || CFNumberIsFloatType(ch) ||
+                !CFNumberGetValue(ch, kCFNumberSInt64Type, &v) || v < 1 || v > 256) return {};
+            channels = static_cast<uint32_t>(v);
         }
         uint32_t sampleRate = 48000;
         CFNumberRef sr = (CFNumberRef)CFDictionaryGetValue(d, CFSTR("sampleRate"));
-        if (sr && CFGetTypeID(sr) == CFNumberGetTypeID()) {
-            int v = 0;
-            CFNumberGetValue(sr, kCFNumberIntType, &v);
-            if (v >= 8000 && v <= 384000) sampleRate = (uint32_t)v;
+        if (sr) {
+            int64_t v = 0;
+            if (CFGetTypeID(sr) != CFNumberGetTypeID() || CFNumberIsFloatType(sr) ||
+                !CFNumberGetValue(sr, kCFNumberSInt64Type, &v) || v < 8000 || v > 384000) return {};
+            sampleRate = static_cast<uint32_t>(v);
         }
-        if (!id.empty() && !name.empty()) out.push_back({id, name, channels, sampleRate});
+        if (id.empty() || name.empty() || !ids.insert(id).second) return {};
+        totalChannels += channels;
+        if (totalChannels > 512) return {};
+        out.push_back({id, name, channels, sampleRate});
     }
-    CFRelease(plist);
     return out;
 }
 
@@ -199,12 +216,13 @@ static DeviceEntry BuildDevice(const DeviceConfig& cfg) {
 // Reconciles the live device set against the config file. A channel count change
 // cannot be applied in place, so it becomes a remove followed by an add.
 static void SyncDevices() {
-    const auto configs = ReadConfig();
     std::lock_guard<std::mutex> lock(gDevicesMutex);
+    const auto configs = ReadConfig();
+    if (!configs) return;
 
     for (auto it = gDevices.begin(); it != gDevices.end();) {
         const auto* cfg = [&]() -> const DeviceConfig* {
-            for (const auto& c : configs) if (c.id == it->first) return &c;
+            for (const auto& c : *configs) if (c.id == it->first) return &c;
             return nullptr;
         }();
         if (!cfg || cfg->channels != it->second.channels
@@ -217,7 +235,7 @@ static void SyncDevices() {
         }
     }
 
-    for (const auto& cfg : configs) {
+    for (const auto& cfg : *configs) {
         if (gDevices.count(cfg.id)) continue;
         auto entry = BuildDevice(cfg);
         gPlugin->AddDevice(entry.device);
