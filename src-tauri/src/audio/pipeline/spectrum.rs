@@ -15,6 +15,7 @@ pub struct SpectrumCalculator {
     hann: Vec<f32>,
     in_buf: Vec<f32>,
     spectrum_buf: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
     last_sample_rate: u32,
     band_bins: Vec<(usize, usize)>,
 }
@@ -25,6 +26,7 @@ impl SpectrumCalculator {
         let r2c = planner.plan_fft_forward(FFT_SIZE);
         let in_buf = r2c.make_input_vec();
         let spectrum_buf = r2c.make_output_vec();
+        let scratch = r2c.make_scratch_vec();
 
         let mut hann = vec![0.0_f32; FFT_SIZE];
         for (i, h) in hann.iter_mut().enumerate() {
@@ -36,6 +38,7 @@ impl SpectrumCalculator {
             hann,
             in_buf,
             spectrum_buf,
+            scratch,
             last_sample_rate: 0,
             band_bins: Vec::with_capacity(BARS),
         };
@@ -69,14 +72,14 @@ impl SpectrumCalculator {
         interleaved: &[f32],
         channels: usize,
         sample_rate: u32,
-    ) -> Vec<f32> {
+    ) -> [f32; BARS] {
         self.update_bands(sample_rate);
         let ch = channels.max(1);
         let cap_ch = ch.min(MAX_CH);
         let frames = interleaved.len() / ch;
         let n = FFT_SIZE.min(frames);
 
-        let mut band_peaks = vec![0.0_f32; BARS];
+        let mut bars = [0.0_f32; BARS];
 
         for c in 0..cap_ch {
             // Fill input with Hann-windowed samples for this channel
@@ -89,34 +92,50 @@ impl SpectrumCalculator {
 
             if self
                 .r2c
-                .process(&mut self.in_buf, &mut self.spectrum_buf)
+                .process_with_scratch(&mut self.in_buf, &mut self.spectrum_buf, &mut self.scratch)
                 .is_ok()
             {
-                for b in 0..BARS {
-                    let (lo, hi) = self.band_bins[b];
-                    let mut peak = band_peaks[b];
-                    for k in lo..hi {
-                        let c = self.spectrum_buf[k];
-                        let mag = (c.re * c.re + c.im * c.im).sqrt();
-                        if mag > peak {
-                            peak = mag;
+                // Square root is monotone: defer it until after all channels.
+                for (peak, &(lo, hi)) in bars.iter_mut().zip(&self.band_bins) {
+                    for c in &self.spectrum_buf[lo..hi] {
+                        let power = c.re * c.re + c.im * c.im;
+                        if power > *peak {
+                            *peak = power;
                         }
                     }
-                    band_peaks[b] = peak;
                 }
             }
         }
 
         // Convert to normalized dB
         let bins_norm = BINS as f32;
-        let mut bars_db = vec![DB_FLOOR; BARS];
-        for b in 0..BARS {
-            let norm = band_peaks[b] / bins_norm;
-            if norm > 1e-7 {
-                bars_db[b] = (20.0 * norm.log10()).max(DB_FLOOR);
-            }
+        for bar in &mut bars {
+            let norm = bar.sqrt() / bins_norm;
+            *bar = if norm > 1e-7 {
+                (20.0 * norm.log10()).max(DB_FLOOR)
+            } else {
+                DB_FLOOR
+            };
         }
 
-        bars_db
+        bars
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_uses_loudest_channel_and_clears_previous_peaks() {
+        let mut calc = SpectrumCalculator::new();
+        let tone: Vec<_> = (0..FFT_SIZE)
+            .map(|i| (2.0 * PI * 128.0 * i as f32 / FFT_SIZE as f32).sin())
+            .collect();
+        let stereo: Vec<_> = tone.iter().flat_map(|&x| [0.0, x]).collect();
+        let mono = calc.calculate_bars(&tone, 1, 48000);
+        assert!(mono.iter().any(|&db| db > -7.0));
+        assert_eq!(calc.calculate_bars(&stereo, 2, 48000), mono);
+        assert_eq!(calc.calculate_bars(&[], 2, 44100), [DB_FLOOR; BARS]);
     }
 }

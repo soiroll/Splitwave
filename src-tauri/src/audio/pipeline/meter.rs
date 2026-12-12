@@ -349,7 +349,7 @@ pub(super) fn spawn_meter_thread(
     let join = thread::Builder::new()
         .name("meter-tick".into())
         .spawn(move || {
-            let mut spectrum_calc = SpectrumCalculator::new();
+            let mut spectrum_calc = None;
             let mut interleaved = Vec::new();
             while !stop_thread.load(Ordering::SeqCst) {
                 thread::sleep(METER_TICK);
@@ -393,12 +393,14 @@ pub(super) fn spawn_meter_thread(
                 for s in &scopes {
                     if s.is_spectrum() {
                         let ch = s.snapshot_into(&mut interleaved);
-                        let bars = spectrum_calc.calculate_bars(&interleaved, ch, s.sample_rate);
+                        let bars = spectrum_calc
+                            .get_or_insert_with(SpectrumCalculator::new)
+                            .calculate_bars(&interleaved, ch, s.sample_rate);
                         let _ = app.emit(
                             SPECTRUM_EVENT,
                             json!({
                                 "nodeId": s.node_id,
-                                "bars": bars,
+                                "bars": bars.as_slice(),
                                 "sampleRate": s.sample_rate,
                             }),
                         );
