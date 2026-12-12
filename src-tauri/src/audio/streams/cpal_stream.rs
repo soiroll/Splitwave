@@ -168,14 +168,7 @@ where
                 if out_channels == 0 || data.is_empty() {
                     return;
                 }
-                let callback_frames = data.len() / out_channels;
-                for out_chunk in data.chunks_mut(buf.len()) {
-                    let samples = out_chunk.len();
-                    fill(&mut buf[..samples], callback_frames);
-                    for (out, sample) in out_chunk.iter_mut().zip(&buf[..samples]) {
-                        *out = T::from_sample(*sample);
-                    }
-                }
+                render_output_chunks(data, &mut buf, out_channels, &mut fill, T::from_sample);
             },
             err_cb,
             None,
@@ -197,4 +190,48 @@ where
         .play()
         .map_err(|e| AppError::Stream(format!("output play: {e}")))?;
     Ok(stream)
+}
+
+fn render_output_chunks<T>(
+    data: &mut [T],
+    scratch: &mut [f32],
+    channels: usize,
+    fill: &mut impl FnMut(&mut [f32], usize),
+    convert: impl Fn(f32) -> T,
+) {
+    for chunk in data.chunks_mut(scratch.len()) {
+        let frames = chunk.len() / channels;
+        let samples = frames * channels;
+        fill(&mut scratch[..samples], frames);
+        scratch[samples..chunk.len()].fill(0.0);
+        for (output, &sample) in chunk.iter_mut().zip(scratch.iter()) {
+            *output = convert(sample);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_output_chunks;
+
+    #[test]
+    fn renders_each_complete_frame_once_when_output_exceeds_scratch() {
+        let mut output = [99.0; 11];
+        let mut scratch = [99.0; 4];
+        let mut next_frame = 1;
+        render_output_chunks(
+            &mut output,
+            &mut scratch,
+            2,
+            &mut |chunk, frames| {
+                assert_eq!(chunk.len(), frames * 2);
+                for frame in chunk.chunks_exact_mut(2) {
+                    frame.fill(next_frame as f32);
+                    next_frame += 1;
+                }
+            },
+            |sample| sample,
+        );
+        assert_eq!(output, [1., 1., 2., 2., 3., 3., 4., 4., 5., 5., 0.]);
+    }
 }
