@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onDestroy } from 'svelte';
 	import { tauriListen } from '$lib/utils/tauri_event';
 
 	let { nodeId, horizontal = false }: { nodeId: string; horizontal?: boolean } = $props();
@@ -21,21 +21,23 @@
 		} else {
 			displayGrDb = Math.max(targetGrDb, displayGrDb - FALL_DB_PER_SEC * dt);
 		}
-		rafId = requestAnimationFrame(tick);
+		if (displayGrDb > targetGrDb) {
+			rafId = requestAnimationFrame(tick);
+		} else {
+			rafId = undefined;
+			lastFrame = 0;
+		}
 	}
 
 	tauriListen<{ nodeId: string; grLin: number }>('audio://gr', (p) => {
 		if (p.nodeId !== nodeId) return;
 		const lin = Math.max(1e-6, Math.min(1, p.grLin));
 		targetGrDb = -20 * Math.log10(lin);
-	});
-
-	onMount(() => {
-		rafId = requestAnimationFrame(tick);
+		if (rafId === undefined && targetGrDb !== displayGrDb) rafId = requestAnimationFrame(tick);
 	});
 
 	onDestroy(() => {
-		if (rafId) cancelAnimationFrame(rafId);
+		if (rafId !== undefined) cancelAnimationFrame(rafId);
 	});
 
 	function grToPct(db: number): number {

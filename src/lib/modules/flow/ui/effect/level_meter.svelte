@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy } from 'svelte';
 	import { tauriListen } from '$lib/utils/tauri_event';
 	import { type Node, type NodeProps } from '@xyflow/svelte';
 	import type { LevelMeterNodeData } from '$lib/modules/pipeline/types';
@@ -33,8 +33,8 @@
 		rms: number[];
 	}
 
-	let targetPeaks: number[] = [];
-	let targetRms: number[] = [];
+	const targetPeaks: number[] = [];
+	const targetRms: number[] = [];
 
 	let displayPeaks = $state<number[]>([]);
 	let displayRms = $state<number[]>([]);
@@ -86,40 +86,46 @@
 		const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.1) : 0;
 		lastFrame = now;
 		const n = targetPeaks.length;
-		const nextPeaks = new Array(n);
-		const nextRms = new Array(n);
-		const nextHolds = new Array(n);
-		const nextMax = new Array(n);
-		const nextClips = new Array(n);
+		if (displayPeaks.length > n) {
+			displayPeaks.length = n;
+			displayRms.length = n;
+			holdPeaks.length = n;
+			holdTimes.length = n;
+			maxPeaks.length = n;
+			clips.length = n;
+		}
+		let decaying = false;
 		for (let i = 0; i < n; i++) {
-			const tp = ampToDb(targetPeaks[i]);
-			const tr = ampToDb(targetRms[i] ?? 0);
-			nextPeaks[i] = fall(tp, displayPeaks[i] ?? -Infinity, dt);
-			nextRms[i] = fall(tr, displayRms[i] ?? -Infinity, dt);
+			const tp = targetPeaks[i];
+			const tr = targetRms[i];
+			const peak = fall(tp, displayPeaks[i] ?? -Infinity, dt);
+			const rms = fall(tr, displayRms[i] ?? -Infinity, dt);
+			displayPeaks[i] = peak;
+			displayRms[i] = rms;
 			const h = holdPeaks[i] ?? -Infinity;
 			if (tp > h) {
-				nextHolds[i] = tp;
+				holdPeaks[i] = tp;
 				holdTimes[i] = now;
 			} else if (now - (holdTimes[i] ?? 0) > HOLD_TIME_MS) {
-				nextHolds[i] = Math.max(tp, h - HOLD_FALL_DB_PER_SEC * dt);
+				holdPeaks[i] = Math.max(tp, h - HOLD_FALL_DB_PER_SEC * dt);
 			} else {
-				nextHolds[i] = h;
+				holdPeaks[i] = h;
 			}
-			nextMax[i] = Math.max(maxPeaks[i] ?? -Infinity, tp);
-			nextClips[i] = (clips[i] ?? false) || targetPeaks[i] >= 1.0;
+			maxPeaks[i] = Math.max(maxPeaks[i] ?? -Infinity, tp);
+			clips[i] = (clips[i] ?? false) || tp >= 0;
+			if (peak > Math.max(tp, DB_FLOOR) || rms > Math.max(tr, DB_FLOOR) || holdPeaks[i] > Math.max(tp, DB_FLOOR)) {
+				decaying = true;
+			}
 		}
-		displayPeaks = nextPeaks;
-		displayRms = nextRms;
-		holdPeaks = nextHolds;
-		maxPeaks = nextMax;
-		clips = nextClips;
-		rafId = requestAnimationFrame(tick);
+		rafId = decaying ? requestAnimationFrame(tick) : undefined;
+		if (!decaying) lastFrame = 0;
 	}
 
 	function resetPeaks() {
 		holdPeaks = holdPeaks.map(() => -Infinity);
 		maxPeaks = maxPeaks.map(() => -Infinity);
 		clips = clips.map(() => false);
+		if (rafId === undefined) rafId = requestAnimationFrame(tick);
 	}
 
 	function handleBarKey(e: KeyboardEvent) {
@@ -132,17 +138,22 @@
 	unlistenReset = onNodeAction(id, 'resetPeaks', () => resetPeaks());
 	tauriListen<MeterTick>('audio://meter', (p) => {
 		if (p.nodeId !== id) return;
-		targetPeaks = p.peaks;
-		targetRms = p.rms;
-	});
-
-	onMount(() => {
-		rafId = requestAnimationFrame(tick);
+		const n = p.peaks.length;
+		let changed = targetPeaks.length !== n;
+		targetPeaks.length = targetRms.length = n;
+		for (let i = 0; i < n; i++) {
+			const peak = ampToDb(p.peaks[i]);
+			const rms = ampToDb(p.rms[i] ?? 0);
+			if (peak !== targetPeaks[i] || rms !== targetRms[i]) changed = true;
+			targetPeaks[i] = peak;
+			targetRms[i] = rms;
+		}
+		if (changed && rafId === undefined) rafId = requestAnimationFrame(tick);
 	});
 
 	onDestroy(() => {
 		unlistenReset?.();
-		if (rafId) cancelAnimationFrame(rafId);
+		if (rafId !== undefined) cancelAnimationFrame(rafId);
 	});
 </script>
 
