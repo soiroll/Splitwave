@@ -7,9 +7,7 @@
 	import { pipelineStore } from '$lib/modules/pipeline/stores.svelte';
 	import { installErrorHandlers } from '$lib/modules/error';
 	import { ErrorModal } from '$lib/modules/error/ui';
-	import { checkForUpdates } from '$lib/modules/updater';
 	import { appSettings } from '$lib/modules/settings/stores.svelte';
-	import { UpdateBanner } from '$lib/modules/updater/ui';
 	import { DebugPanel } from '$lib/modules/debug';
 	import { loadAppInfo } from '$lib/modules/app_info';
 	import { ModalRender } from '$lib/modules/overlay/ui';
@@ -65,9 +63,6 @@
 			case 'about':
 				modalManager.open('', AboutModal, { canClose: true });
 				break;
-			case 'check_updates':
-				checkForUpdates().catch(() => {});
-				break;
 			case 'undo':
 				pipelineStore.editorActions?.undo();
 				break;
@@ -107,7 +102,6 @@
 			await audioStore.autoActivateOnLaunch();
 		} catch {}
 		pipelineStore.refresh().catch(() => {});
-		if (appSettings.checkUpdatesOnLaunch) checkForUpdates(true).catch(() => {});
 		listen<string>('menu://action', (e) => handleMenu(e.payload))
 			.then((fn) => {
 				unlistenMenu = fn;
@@ -129,8 +123,6 @@
 		audioStore.destroy();
 	});
 </script>
-
-<UpdateBanner />
 
 <main class="flex h-screen flex-col overflow-hidden">
 	{@render children()}

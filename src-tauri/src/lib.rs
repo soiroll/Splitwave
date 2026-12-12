@@ -175,8 +175,6 @@ pub fn take_crash_reports() -> Vec<serde_json::Value> {
 #[cfg(target_os = "macos")]
 fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let about_action = MenuItemBuilder::with_id("about", "About Splitwave").build(app)?;
-    let check_updates =
-        MenuItemBuilder::with_id("check_updates", "Check for Updates...").build(app)?;
     let undo_action = MenuItemBuilder::with_id("undo", "Undo")
         .accelerator("CmdOrCtrl+Z")
         .build(app)?;
@@ -198,8 +196,6 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
 
     let app_submenu = SubmenuBuilder::new(app, "Splitwave")
         .item(&about_action)
-        .separator()
-        .item(&check_updates)
         .separator()
         .hide()
         .hide_others()
@@ -362,7 +358,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -415,8 +410,6 @@ pub fn run() {
             commands::set_device_volume,
             commands::watch_device_volume,
             commands::unwatch_device_volume,
-            commands::diagnose_update_error,
-            commands::check_for_updates,
             commands::webrtc_disconnect_peer,
             commands::webrtc_set_peer_muted,
             commands::webrtc_leave_room,
