@@ -24,6 +24,7 @@
 	}
 
 	const BARS = 80;
+	const barColors = Array.from({ length: BARS }, (_, b) => `hsl(${210 - (b / BARS) * 210} 85% 55%)`);
 	const F_MIN = 20;
 	const DB_FLOOR = -96;
 
@@ -49,10 +50,9 @@
 			const rect = entries[0].contentRect;
 			const w = Math.round(rect.width);
 			const h = Math.round(rect.height);
-			requestAnimationFrame(() => {
-				if (w > 0 && w !== W) W = w;
-				if (h > 0 && h !== Hpx) Hpx = h;
-			});
+			if (w > 0 && w !== W) W = w;
+			if (h > 0 && h !== Hpx) Hpx = h;
+			scheduleRender();
 		});
 		ro.observe(plotWrap);
 		return () => ro.disconnect();
@@ -90,12 +90,15 @@
 		if (sr > 0) sampleRate = sr;
 		const rise = 1 - 0.85 * smoothing;
 		const fall = 0.4 - 0.37 * smoothing;
+		let changed = !hasSignal;
 		for (let b = 0; b < BARS; b++) {
 			const target = bars[b] ?? DB_FLOOR;
 			const cur = barDb[b];
 			barDb[b] = cur + (target - cur) * (target > cur ? rise : fall);
+			if (barDb[b] !== cur) changed = true;
 		}
 		hasSignal = true;
+		if (changed) scheduleRender();
 	}
 
 	function renderCanvas() {
@@ -120,16 +123,19 @@
 			const y = dbToY(barDb[b]);
 			const h = plotH - y;
 			if (h > 0) {
-				ctx.fillStyle = `hsl(${210 - (b / BARS) * 210} 85% 55%)`;
+				ctx.fillStyle = barColors[b];
 				ctx.fillRect(SCALE_W + b * step, y, Math.max(1, step - 1), h);
 			}
 		}
 	}
 
 	let rafId: number | undefined;
-	function frame() {
-		if (hasSignal) renderCanvas();
-		rafId = requestAnimationFrame(frame);
+	function scheduleRender() {
+		if (!hasSignal || rafId !== undefined) return;
+		rafId = requestAnimationFrame(() => {
+			rafId = undefined;
+			renderCanvas();
+		});
 	}
 
 	interface SpectrumTick {
@@ -145,7 +151,6 @@
 			if (p.nodeId !== id) return;
 			updateBars(p.bars, p.sampleRate);
 		});
-		rafId = requestAnimationFrame(frame);
 	});
 
 	onDestroy(() => {
@@ -153,6 +158,8 @@
 		if (rafId !== undefined) cancelAnimationFrame(rafId);
 	});
 </script>
+
+<svelte:window onresize={scheduleRender} />
 
 <div class={['flex flex-col rounded-2xl border border-neutral-400 bg-neutral-200 shadow-sm', isPreview ? 'h-40 w-80' : 'h-full w-full']}>
 	{#if !isPreview}
