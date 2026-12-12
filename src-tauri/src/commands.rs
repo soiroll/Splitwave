@@ -7,7 +7,7 @@ use tracing::{error, info};
 
 use crate::audio::device::{self, DeviceInfo, DeviceKind, NativeDeviceInfo};
 use crate::audio::engine::Command;
-use crate::audio::graph::{GraphSpec, OpusApplication};
+use crate::audio::graph::{GraphSpec, NodeKind, OpusApplication, ValidGraph};
 use crate::audio::permission::{self, CapturePermission};
 use crate::audio::system_audio::{self, AudioApplication};
 use crate::audio::virtual_device::{self, VirtualDeviceConfig, VirtualDriverStatus};
@@ -351,7 +351,7 @@ pub async fn start_pipeline(
     app: AppHandle,
 ) -> AppResult<()> {
     info!(nodes = graph.nodes.len(), "starting pipeline");
-    let valid = graph.validate()?;
+    let valid = validate_local_pipeline(&graph)?;
     let tx = state.audio_tx.clone();
     let spawned = app.clone();
     let result = audio_request(tx, move |reply| Command::Start {
@@ -420,7 +420,7 @@ pub async fn reconcile_pipeline(
     app: AppHandle,
 ) -> AppResult<()> {
     info!(nodes = graph.nodes.len(), "reconciling pipeline");
-    let valid = graph.validate()?;
+    let valid = validate_local_pipeline(&graph)?;
     let tx = state.audio_tx.clone();
     audio_request(tx, move |reply| Command::Reconcile {
         graph: valid,
@@ -428,6 +428,17 @@ pub async fn reconcile_pipeline(
         reply,
     })
     .await?
+}
+
+fn validate_local_pipeline(graph: &GraphSpec) -> AppResult<ValidGraph> {
+    if graph.nodes.iter().any(|node| {
+        matches!(node.kind, NodeKind::WebRtcCollaborator | NodeKind::NetReceiver | NodeKind::NetSender)
+    }) {
+        return Err(AppError::Validation(
+            "Remove network audio nodes before starting a pipeline in this build".into(),
+        ));
+    }
+    graph.validate()
 }
 
 #[tauri::command]
@@ -515,18 +526,6 @@ pub async fn windows_virtual_cable_status(
         .map_err(|_| {
             virtual_device::WindowsVirtualCableError::operation_failed(
                 "Status query stopped unexpectedly",
-            )
-        })?
-}
-
-#[tauri::command]
-pub async fn install_windows_virtual_cable(
-) -> Result<virtual_device::WindowsVirtualCableStatus, virtual_device::WindowsVirtualCableError> {
-    tauri::async_runtime::spawn_blocking(virtual_device::install_windows_virtual_cable)
-        .await
-        .map_err(|_| {
-            virtual_device::WindowsVirtualCableError::operation_failed(
-                "Installation task stopped unexpectedly",
             )
         })?
 }

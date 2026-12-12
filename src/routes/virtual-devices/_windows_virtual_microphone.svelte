@@ -7,52 +7,18 @@
 
 	let status = $state<WindowsVirtualCableStatus | null>(null);
 	let checking = $state(true);
-	let installing = $state(false);
 	let issue = $state<string | null>(null);
 
 	const needsRestart = $derived(status?.state === 'rebootRequired' || status?.state === 'removalPendingReboot');
 	const incomplete = $derived(status?.state === 'partial');
 	const ready = $derived(!!status?.usable && !!status.renderEndpointName && !!status.captureEndpointName);
 
-	function errorCode(value: unknown): string | null {
-		if (!value || typeof value !== 'object' || !('code' in value)) return null;
-		return typeof value.code === 'string' ? value.code : null;
-	}
-
 	function errorMessage(value: unknown): string | null {
 		if (!value || typeof value !== 'object' || !('message' in value)) return null;
 		return typeof value.message === 'string' && value.message.trim() ? value.message : null;
 	}
 
-	function friendlyIssue(value: unknown): string {
-		switch (errorCode(value)) {
-			case 'elevationCancelled':
-				return 'Administrator approval was cancelled.';
-			case 'downloadFailed':
-				return 'Splitwave could not download VB-CABLE. Check your connection and try again.';
-			case 'downloadTimedOut':
-				return 'Downloading VB-CABLE timed out. Check your connection and try again.';
-			case 'checksumMismatch':
-				return 'The downloaded VB-CABLE archive failed its SHA-256 check, so Splitwave did not run it.';
-			case 'invalidSignature':
-				return errorMessage(value) ?? 'The downloaded driver could not be verified, so Splitwave did not run it.';
-			case 'driverPackageNotDetected':
-				return 'VB-CABLE installer finished, but Windows did not register the expected driver.';
-			case 'helperResultMissing':
-			case 'helperResultInvalid':
-				return 'Splitwave could not read the installer result. Details were written to the app log.';
-			case 'operationInProgress':
-				return 'Another virtual microphone operation is already in progress.';
-			case 'installerTimedOut':
-			case 'helperTimedOut':
-				return 'VB-CABLE setup took too long and was stopped. Try the installation again.';
-			default:
-				return errorMessage(value) ?? 'The virtual microphone could not be installed.';
-		}
-	}
-
 	async function loadStatus(showLoading = status === null) {
-		if (installing) return;
 		checking = showLoading;
 		try {
 			status = await methods.windowsVirtualCableStatus();
@@ -61,24 +27,6 @@
 			issue = errorMessage(error) ?? 'Splitwave could not check the Windows virtual microphone status.';
 		} finally {
 			checking = false;
-		}
-	}
-
-	async function install() {
-		issue = null;
-		installing = true;
-		try {
-			status = await methods.installWindowsVirtualCable();
-		} catch (error) {
-			issue = friendlyIssue(error);
-			try {
-				status = await methods.windowsVirtualCableStatus();
-				if (status.usable) issue = null;
-			} catch {
-				// Keep the installation error when the follow-up probe also fails.
-			}
-		} finally {
-			installing = false;
 		}
 	}
 
@@ -123,11 +71,7 @@
 				<p class="text-xs text-neutral-900">Status unavailable</p>
 			{/if}
 		</div>
-		{#if !checking && status?.state === 'notInstalled'}
-			<button type="button" class="button-main green rounded-lg" onclick={install} disabled={installing}>
-				{installing ? 'Installing...' : 'Install virtual microphone'}
-			</button>
-		{:else if !installing && (issue || needsRestart || incomplete || status?.state === 'unknownOwnership')}
+		{#if !checking && (issue || needsRestart || incomplete || status?.state === 'unknownOwnership')}
 			<button type="button" class="button-main primary rounded-lg" onclick={() => loadStatus(true)}>Check again</button>
 		{/if}
 	</div>
@@ -157,7 +101,7 @@
 		<p class="text-xs leading-relaxed text-neutral-1000">Splitwave found only part of the expected VB-CABLE installation and will not modify it.</p>
 	{:else if status?.state === 'notInstalled'}
 		<p class="text-xs leading-relaxed text-neutral-1000">
-			Splitwave downloads the standard VB-Audio package from its official source. Administrator approval and a Windows restart may be required.
+			Install VB-CABLE from VB-Audio. Splitwave checks for it when this window regains focus.
 		</p>
 	{/if}
 

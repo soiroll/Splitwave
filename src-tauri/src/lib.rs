@@ -128,11 +128,6 @@ fn mark_clean_exit() {
     watchdog::clear_marker();
 }
 
-#[cfg(target_os = "windows")]
-pub fn run_windows_vb_cable_helper() -> Option<i32> {
-    audio::virtual_device::windows_cable::run_helper()
-}
-
 pub fn app_handle() -> Option<&'static AppHandle> {
     APP_HANDLE.get()
 }
@@ -398,7 +393,6 @@ pub fn run() {
             commands::get_app_icons,
             commands::virtual_driver_status,
             commands::windows_virtual_cable_status,
-            commands::install_windows_virtual_cable,
             commands::install_virtual_driver,
             commands::uninstall_virtual_driver,
             commands::apply_virtual_devices,
@@ -423,18 +417,12 @@ pub fn run() {
             commands::unwatch_device_volume,
             commands::diagnose_update_error,
             commands::check_for_updates,
-            commands::webrtc_create_offer,
-            commands::webrtc_accept_offer,
-            commands::webrtc_complete_handshake,
             commands::webrtc_disconnect_peer,
             commands::webrtc_set_peer_muted,
-            commands::webrtc_create_room,
-            commands::webrtc_join_room,
             commands::webrtc_leave_room,
             commands::webrtc_peer_pings,
             commands::webrtc_peer_stats,
             commands::webrtc_buffer_ms,
-            commands::net_receiver_listen,
             commands::net_receiver_release,
             commands::net_receiver_stats,
             commands::net_sender_stats,

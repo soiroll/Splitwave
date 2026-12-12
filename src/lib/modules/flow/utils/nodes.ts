@@ -330,7 +330,7 @@ export const nodeTypes: NodeTypes = Object.fromEntries(Object.entries(registry).
 
 export const kinds: NodeKind[] = Object.keys(registry) as NodeKind[];
 
-export const categoryOrder: NodeCategory[] = ['input', 'output', 'monitor', 'network', 'effect'];
+export const categoryOrder: NodeCategory[] = ['input', 'output', 'monitor', 'effect'];
 
 export const categoryLabel: Record<NodeCategory, string> = {
 	input: 'Inputs',
@@ -345,7 +345,7 @@ export const kindsByCategory: Record<NodeCategory, NodeKind[]> = categoryOrder.r
 		acc[category] = kinds.filter((k) => registry[k].category === category);
 		return acc;
 	},
-	{} as Record<NodeCategory, NodeKind[]>
+	{ network: [] } as Record<NodeCategory, NodeKind[]>
 );
 
 // Default data must not leak references to the registry copy, otherwise

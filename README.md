@@ -40,8 +40,8 @@ Requires Windows 10 version 2004 or newer (for per-app capture) and the [WebView
 
 To expose a Splitwave output as a microphone:
 
-1. Open **Virtual devices** and choose **Install virtual microphone**.
-2. Complete the VB-CABLE installer.
+1. Download VB-CABLE from VB-Audio and complete its installer.
+2. Open **Virtual devices** in Splitwave to check that both endpoints are available.
 3. Restart Windows if Splitwave shows **Restart required**.
 4. Select `CABLE Input` in a Speaker node.
 5. Select `CABLE Output` as the microphone in the target app.
