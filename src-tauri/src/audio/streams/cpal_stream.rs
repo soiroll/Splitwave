@@ -1,10 +1,8 @@
 //! Build cpal input/output streams (CoreAudio on macOS, WASAPI on Windows)
 //! with runtime sample-format dispatch.
 //!
-//! Internally the pipeline carries `f32` interleaved stereo. Input streams convert
-//! the device-native sample format (`i8/i16/i32/u8/u16/u32/f32/f64`) to f32 stereo
-//! losslessly. Output streams accept f32 stereo and convert back to the device-
-//! native format.
+//! Internally the pipeline uses interleaved `f32`. Other device formats are
+//! converted at the stream boundary.
 //!
 //! Each cpal input is broadcast to N subscriber producer rings (one per output
 //! that uses this input). On any ring full, that ring drops the current frame
@@ -31,9 +29,15 @@ pub fn build_input_stream(
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> AppResult<cpal::Stream> {
     match sample_format {
-        SampleFormat::F32 => {
-            build_input_typed::<f32>(device, config, src_channels, bridge, meter, err_cb)
-        }
+        SampleFormat::F32 => build_input_callback::<f32>(
+            device,
+            config,
+            src_channels,
+            bridge,
+            meter,
+            |data, consume| consume(data),
+            err_cb,
+        ),
         SampleFormat::I16 => {
             build_input_typed::<i16>(device, config, src_channels, bridge, meter, err_cb)
         }
@@ -65,7 +69,7 @@ fn build_input_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     src_channels: usize,
-    mut bridge: BroadcastRx,
+    bridge: BroadcastRx,
     meter: Option<MeterHandle>,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> AppResult<cpal::Stream>
@@ -74,6 +78,35 @@ where
     f32: cpal::FromSample<T>,
 {
     let mut staging: Vec<f32> = vec![0.0; 16384];
+    build_input_callback::<T>(
+        device,
+        config,
+        src_channels,
+        bridge,
+        meter,
+        move |data, consume| {
+            if staging.len() < data.len() {
+                staging.resize(data.len(), 0.0);
+            }
+            let converted = &mut staging[..data.len()];
+            for (out, &sample) in converted.iter_mut().zip(data) {
+                *out = sample.to_sample::<f32>();
+            }
+            consume(converted);
+        },
+        err_cb,
+    )
+}
+
+fn build_input_callback<T: cpal::SizedSample>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    src_channels: usize,
+    mut bridge: BroadcastRx,
+    meter: Option<MeterHandle>,
+    mut with_f32: impl FnMut(&[T], &mut dyn FnMut(&[f32])) + Send + 'static,
+    err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
+) -> AppResult<cpal::Stream> {
     let stream = device
         .build_input_stream::<T, _, _>(
             config,
@@ -82,17 +115,12 @@ where
                 if src_channels == 0 || data.is_empty() {
                     return;
                 }
-                let needed = data.len();
-                if staging.len() < needed {
-                    staging.resize(needed, 0.0);
-                }
-                for (o, &s) in staging[..needed].iter_mut().zip(data) {
-                    *o = s.to_sample::<f32>();
-                }
-                if let Some(m) = &meter {
-                    update_meter(m, &staging[..needed], src_channels);
-                }
-                bridge.broadcast(&staging[..needed]);
+                with_f32(data, &mut |samples| {
+                    if let Some(m) = &meter {
+                        update_meter(m, samples, src_channels);
+                    }
+                    bridge.broadcast(samples);
+                });
             },
             err_cb,
             None,
@@ -104,13 +132,13 @@ where
     Ok(stream)
 }
 
-/// Build and start an output stream that pulls f32 stereo from `fill`.
+/// Build and start an output stream. `fill` writes every sample in its f32 slice.
 pub fn build_output_stream<F>(
     device: &cpal::Device,
     config: &StreamConfig,
     sample_format: SampleFormat,
     out_channels: usize,
-    fill: F,
+    mut fill: F,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> AppResult<cpal::Stream>
 where
@@ -118,7 +146,19 @@ where
 {
     match sample_format {
         SampleFormat::F32 => {
-            build_output_typed::<f32, _>(device, config, out_channels, fill, err_cb)
+            let block_samples = output_block_samples(config, out_channels);
+            start_output(
+                device,
+                config,
+                move |data: &mut [f32]| {
+                    if out_channels != 0 {
+                        for chunk in data.chunks_mut(block_samples) {
+                            fill_output_chunk(chunk, out_channels, &mut fill);
+                        }
+                    }
+                },
+                err_cb,
+            )
         }
         SampleFormat::I16 => {
             build_output_typed::<i16, _>(device, config, out_channels, fill, err_cb)
@@ -154,25 +194,35 @@ where
     T: Sample + cpal::SizedSample + cpal::FromSample<f32> + Send + 'static,
     F: FnMut(&mut [f32], usize) + Send + 'static,
 {
-    const DEFAULT_SCRATCH_FRAMES: usize = 1024;
-    let configured_frames = match config.buffer_size {
-        cpal::BufferSize::Fixed(frames) => frames as usize,
-        cpal::BufferSize::Default => DEFAULT_SCRATCH_FRAMES,
-    };
-    let scratch_samples = configured_frames.max(1) * out_channels.max(1);
-    let mut buf: Vec<f32> = vec![0.0; scratch_samples];
-    let stream = device
-        .build_output_stream::<T, _, _>(
-            config,
-            move |data, _| {
-                if out_channels == 0 || data.is_empty() {
-                    return;
-                }
+    let mut buf = vec![0.0; output_block_samples(config, out_channels)];
+    start_output::<T>(
+        device,
+        config,
+        move |data| {
+            if out_channels != 0 {
                 render_output_chunks(data, &mut buf, out_channels, &mut fill, T::from_sample);
-            },
-            err_cb,
-            None,
-        )
+            }
+        },
+        err_cb,
+    )
+}
+
+fn output_block_samples(config: &StreamConfig, channels: usize) -> usize {
+    let frames = match config.buffer_size {
+        cpal::BufferSize::Fixed(frames) => frames as usize,
+        cpal::BufferSize::Default => 1024,
+    };
+    frames.max(1) * channels.max(1)
+}
+
+fn start_output<T: cpal::SizedSample>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    mut render: impl FnMut(&mut [T]) + Send + 'static,
+    err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
+) -> AppResult<cpal::Stream> {
+    let stream = device
+        .build_output_stream::<T, _, _>(config, move |data, _| render(data), err_cb, None)
         .map_err(|e| {
             let device_name = device.name().unwrap_or_else(|_| "<unknown>".into());
             error!(
@@ -192,6 +242,17 @@ where
     Ok(stream)
 }
 
+fn fill_output_chunk(
+    chunk: &mut [f32],
+    channels: usize,
+    fill: &mut impl FnMut(&mut [f32], usize),
+) {
+    let frames = chunk.len() / channels;
+    let (samples, tail) = chunk.split_at_mut(frames * channels);
+    fill(samples, frames);
+    tail.fill(0.0);
+}
+
 fn render_output_chunks<T>(
     data: &mut [T],
     scratch: &mut [f32],
@@ -200,11 +261,9 @@ fn render_output_chunks<T>(
     convert: impl Fn(f32) -> T,
 ) {
     for chunk in data.chunks_mut(scratch.len()) {
-        let frames = chunk.len() / channels;
-        let samples = frames * channels;
-        fill(&mut scratch[..samples], frames);
-        scratch[samples..chunk.len()].fill(0.0);
-        for (output, &sample) in chunk.iter_mut().zip(scratch.iter()) {
+        let converted = &mut scratch[..chunk.len()];
+        fill_output_chunk(converted, channels, fill);
+        for (output, &sample) in chunk.iter_mut().zip(converted.iter()) {
             *output = convert(sample);
         }
     }
