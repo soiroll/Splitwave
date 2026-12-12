@@ -18,7 +18,7 @@ interface Stored {
 }
 
 const DEFAULTS: Stored = {
-	checkUpdatesOnLaunch: true,
+	checkUpdatesOnLaunch: false,
 	includePreReleases: false,
 	maxSnapshots: 20,
 	snapToGrid: false,
