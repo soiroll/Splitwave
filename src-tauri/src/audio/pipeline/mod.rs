@@ -46,7 +46,7 @@ mod worker;
 
 use dag::{build_output_graph, ring_capacity_frames, OutputGraph, OutputMeta, SourceMeta};
 use input::{resolve_input, start_input_stream, InputHandle, ResolvedInput};
-use meter::{spawn_meter_thread, spawn_xrun_thread, MeterTickThread, XrunTickThread};
+use meter::{spawn_meter_thread, spawn_xrun_thread, TickThread};
 use output::{
     resolve_output, start_monitor_worker, start_recorder_worker, start_speaker_stream,
     start_wire_sender_worker, RecorderWorker, ResolvedOutput, SpeakerHandle, SpeakerIo,
@@ -82,12 +82,12 @@ pub struct ActivePipeline {
     lufs: HashMap<String, LufsHandle>,
     gr_handles: HashMap<String, GrHandle>,
     scopes: HashMap<String, WaveformHandle>,
-    meter_thread: Option<MeterTickThread>,
+    meter_thread: Option<TickThread>,
     /// Per-source and per-output rate/glitch stats, rebuilt each reconcile
     /// alongside the graphs.
     source_stats: Vec<SourceMeta>,
     output_stats: Vec<OutputMeta>,
-    xrun_thread: Option<XrunTickThread>,
+    xrun_thread: Option<TickThread>,
     /// `(input_id, slot)` bridges of hot-swapping outputs, kept feeding the old
     /// sub-graph while the new one's rings prefill. Removed after the swap.
     stale_bridges: Vec<(String, usize)>,

@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,14 +35,16 @@ fn off_rate(measured: f64, expected: f64, quantum: f64) -> bool {
     expected > 0.0 && (measured - expected).abs() > (expected * RATE_DEVIATION).max(quantum * 1.5)
 }
 
-pub(super) struct XrunTickThread {
-    stop: Arc<AtomicBool>,
+/// Reconciliation joins both observers. Wake their timed waits immediately
+/// instead of blocking graph edits for the remainder of a polling interval.
+pub(super) struct TickThread {
+    stop: SyncSender<()>,
     join: Option<JoinHandle<()>>,
 }
 
-impl Drop for XrunTickThread {
+impl Drop for TickThread {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.stop.send(());
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -53,15 +55,13 @@ impl Drop for XrunTickThread {
 /// looks wrong: a growing xrun/trim count, or a consumed/produced rate that
 /// has drifted from real time by more than `RATE_DEVIATION`. A healthy run
 /// stays silent. Real elapsed time is measured with `Instant` rather than
-/// assumed to be exactly `XRUN_TICK`, since `thread::sleep` only guarantees
-/// "at least".
+/// assumed to be exactly `XRUN_TICK`, since the timed wait can run late.
 pub(super) fn spawn_xrun_thread(
     sources: Vec<SourceMeta>,
     outputs: Vec<OutputMeta>,
     expected_speaker_streams: i64,
-) -> XrunTickThread {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = stop.clone();
+) -> TickThread {
+    let (stop, shutdown) = mpsc::sync_channel(1);
     let join = thread::Builder::new()
         .name("xrun-tick".into())
         .spawn(move || {
@@ -129,8 +129,7 @@ pub(super) fn spawn_xrun_thread(
             // startup transient, not a defect. Baselines still advance through
             // it so the second window starts clean.
             let mut warmup = true;
-            while !stop_thread.load(Ordering::SeqCst) {
-                thread::sleep(XRUN_TICK);
+            while shutdown.recv_timeout(XRUN_TICK) == Err(RecvTimeoutError::Timeout) {
                 let now = Instant::now();
                 let elapsed_secs = now.duration_since(last_tick).as_secs_f64();
                 last_tick = now;
@@ -317,7 +316,7 @@ pub(super) fn spawn_xrun_thread(
             }
         })
         .expect("spawn xrun tick thread");
-    XrunTickThread {
+    TickThread {
         stop,
         join: Some(join),
     }
@@ -370,36 +369,20 @@ impl serde::Serialize for ChannelSamples<'_> {
     }
 }
 
-pub(super) struct MeterTickThread {
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
-}
-
-impl Drop for MeterTickThread {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
-
 pub(super) fn spawn_meter_thread(
     app: AppHandle,
     meters: Vec<MeterHandle>,
     lufs: Vec<LufsHandle>,
     gr_handles: Vec<GrHandle>,
     scopes: Vec<WaveformHandle>,
-) -> MeterTickThread {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = stop.clone();
+) -> TickThread {
+    let (stop, shutdown) = mpsc::sync_channel(1);
     let join = thread::Builder::new()
         .name("meter-tick".into())
         .spawn(move || {
             let mut spectrum_calc = None;
             let mut interleaved = Vec::new();
-            while !stop_thread.load(Ordering::SeqCst) {
-                thread::sleep(METER_TICK);
+            while shutdown.recv_timeout(METER_TICK) == Err(RecvTimeoutError::Timeout) {
                 for m in &meters {
                     let snap = m.snapshot_and_decay();
                     let _ = app.emit(
@@ -476,7 +459,7 @@ pub(super) fn spawn_meter_thread(
             }
         })
         .expect("spawn meter tick thread");
-    MeterTickThread {
+    TickThread {
         stop,
         join: Some(join),
     }
@@ -485,6 +468,21 @@ pub(super) fn spawn_meter_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_observer_wakes_and_joins_the_waiter() {
+        let (stop, shutdown) = mpsc::sync_channel(1);
+        let (finished, result) = mpsc::channel();
+        let join = thread::spawn(move || {
+            let signal = shutdown.recv_timeout(XRUN_TICK);
+            finished.send(signal).unwrap();
+        });
+        drop(TickThread {
+            stop,
+            join: Some(join),
+        });
+        assert_eq!(result.try_recv(), Ok(Ok(())));
+    }
 
     #[test]
     fn scope_event_matches_channel_major_json() {
