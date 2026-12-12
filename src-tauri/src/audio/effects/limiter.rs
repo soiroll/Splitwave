@@ -17,12 +17,37 @@ pub struct LimiterEffect {
     /// Stereo-interleaved look-ahead delay; both channels share `current_gain`.
     delay_buf: Box<[f32]>,
     delay_pos: usize,
-    /// Per-frame max(|L|, |R|) over the same window as `delay_buf`. Peak in
-    /// the window = `peak_buf.iter().max()`.
-    peak_buf: Box<[f32]>,
+    peaks: PeakWindow,
     current_gain: f32,
     /// Min gain during the last block (1.0 = no limiting).
     pub gr_lin: Arc<AtomicU32>,
+}
+
+/// Leaves [n, 2n) mirror delay slots. Updating one path bounds the work
+/// per frame even for descending peaks, without rounding n to a power of two.
+struct PeakWindow(Box<[f32]>);
+
+impl PeakWindow {
+    fn new(n: usize) -> Self {
+        Self(vec![0.0; 2 * n].into_boxed_slice())
+    }
+
+    #[inline]
+    fn replace(&mut self, slot: usize, value: f32) -> f32 {
+        let tree = &mut self.0;
+        let mut i = tree.len() / 2 + slot;
+        // The original scan ignored NaNs, including in a one-frame window.
+        tree[i] = value.max(0.0);
+        while i > 1 {
+            i /= 2;
+            let peak = tree[2 * i].max(tree[2 * i + 1]);
+            if peak == tree[i] {
+                break;
+            }
+            tree[i] = peak;
+        }
+        tree[1]
+    }
 }
 
 impl LimiterEffect {
@@ -45,7 +70,7 @@ impl LimiterEffect {
                 lookahead_frames,
                 delay_buf: vec![0.0; lookahead_frames * 2].into_boxed_slice(),
                 delay_pos: 0,
-                peak_buf: vec![0.0; lookahead_frames].into_boxed_slice(),
+                peaks: PeakWindow::new(lookahead_frames),
                 current_gain: 1.0,
                 gr_lin: gr_lin.clone(),
             },
@@ -68,7 +93,7 @@ impl LimiterEffect {
             lookahead_frames,
             delay_buf: vec![0.0; lookahead_frames * 2].into_boxed_slice(),
             delay_pos: 0,
-            peak_buf: vec![0.0; lookahead_frames].into_boxed_slice(),
+            peaks: PeakWindow::new(lookahead_frames),
             current_gain: 1.0,
             gr_lin,
         }
@@ -93,19 +118,13 @@ impl Effect for LimiterEffect {
             let r_out = self.delay_buf[self.delay_pos * 2 + 1];
             self.delay_buf[self.delay_pos * 2] = l_in;
             self.delay_buf[self.delay_pos * 2 + 1] = r_in;
-            self.peak_buf[self.delay_pos] = l_in.abs().max(r_in.abs());
+            let peak = self.peaks.replace(self.delay_pos, l_in.abs().max(r_in.abs()));
             self.delay_pos = if self.delay_pos + 1 == lookahead {
                 0
             } else {
                 self.delay_pos + 1
             };
 
-            let mut peak = 0.0_f32;
-            for &p in self.peak_buf.iter() {
-                if p > peak {
-                    peak = p;
-                }
-            }
             let target = if peak > ceiling { ceiling / peak } else { 1.0 };
             if target < self.current_gain {
                 self.current_gain = target;
@@ -124,5 +143,32 @@ impl Effect for LimiterEffect {
 
     fn latency_frames(&self) -> usize {
         self.lookahead_frames
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeakWindow;
+
+    #[test]
+    fn peak_matches_full_scan_across_wraps_and_ties() {
+        for n in [1, 2, 3, 17, 240, 1024] {
+            let mut peaks = PeakWindow::new(n);
+            let mut window = vec![0.0_f32; n];
+            for i in 0..6 * n {
+                let slot = i % n;
+                let value = match i / n {
+                    0 => slot as f32,
+                    1 => (n - slot) as f32,
+                    2 => 0.5,
+                    3 => f32::NAN,
+                    4 => ((i * 73) % 101) as f32,
+                    _ => 0.0,
+                };
+                window[slot] = value;
+                let expected = window.iter().copied().fold(0.0_f32, f32::max);
+                assert_eq!(peaks.replace(slot, value), expected);
+            }
+        }
     }
 }
