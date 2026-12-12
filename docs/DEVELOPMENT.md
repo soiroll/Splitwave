@@ -8,6 +8,7 @@ Setting up a build. For what a reviewable pull request looks like — diff scope
 
 - macOS 13+ with Xcode Command Line Tools (`xcode-select --install`) -- gives you `swiftc` and the SDKs Tauri needs.
 - [CMake](https://cmake.org) (`brew install cmake`) -- builds the bundled Opus encoder.
+- Prepare a reviewed libASPL checkout at `633e0f70203edd87d320fc5a3cae901e1363aac5` under `src-tauri/native/virtual_driver/libASPL`. The build requires clean `src` and `include` trees and uses the local checkout.
 - [Rust](https://rustup.rs) (stable toolchain)
 - [Bun](https://bun.sh) (`curl -fsSL https://bun.sh/install | bash`)
 

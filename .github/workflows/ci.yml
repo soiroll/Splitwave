@@ -39,6 +39,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout pinned libASPL
+        if: runner.os == 'macOS'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: gavv/libASPL
+          ref: 633e0f70203edd87d320fc5a3cae901e1363aac5
+          path: src-tauri/native/virtual_driver/libASPL
+          persist-credentials: false
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:

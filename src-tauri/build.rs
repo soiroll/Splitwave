@@ -115,44 +115,38 @@ fn build_virtual_driver() {
     const LIBASPL_COMMIT: &str = "633e0f70203edd87d320fc5a3cae901e1363aac5";
 
     let libaspl_dir = driver_dir.join("libASPL");
-    if !libaspl_dir.exists() {
-        let status = Command::new("git")
-            .args([
-                "clone",
-                "https://github.com/gavv/libASPL.git",
-                libaspl_dir.to_str().unwrap(),
-            ])
-            .status()
-            .expect("git clone libASPL");
-        if !status.success() {
-            panic!("failed to clone libASPL — check network and try again");
-        }
-    }
-
-    // Only checkout when not already pinned -- a checkout every build touches
-    // .git/index.lock, which the Tauri dev watcher sees as a change and loops.
     let head = Command::new("git")
-        .args(["-C", libaspl_dir.to_str().unwrap(), "rev-parse", "HEAD"])
+        .current_dir(&libaspl_dir)
+        .args(["rev-parse", "HEAD"])
         .output()
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    if head.as_deref() != Some(LIBASPL_COMMIT) {
-        let status = Command::new("git")
-            .args([
-                "-C",
-                libaspl_dir.to_str().unwrap(),
-                "checkout",
-                LIBASPL_COMMIT,
-            ])
-            .status()
-            .expect("git checkout libASPL pin");
-        if !status.success() {
-            panic!(
-                "failed to pin libASPL to {LIBASPL_COMMIT} — \
-                 delete native/virtual_driver/libASPL and rebuild"
-            );
-        }
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    assert!(
+        head.as_deref() == Some(LIBASPL_COMMIT),
+        "Prepare a reviewed libASPL checkout at {LIBASPL_COMMIT} in native/virtual_driver/libASPL"
+    );
+
+    let status = Command::new("git")
+        .current_dir(&libaspl_dir)
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            "src",
+            "include",
+        ])
+        .output()
+        .expect("check libASPL source tree");
+    assert!(
+        status.status.success() && status.stdout.is_empty(),
+        "libASPL src and include must match the pinned checkout"
+    );
+    for dir in ["src", "include"] {
+        println!("cargo:rerun-if-changed={}", libaspl_dir.join(dir).display());
     }
 
     // Collect libASPL sources (all .cpp — .g.cpp files contain vtable implementations)
@@ -169,6 +163,7 @@ fn build_virtual_driver() {
         })
         .collect();
     sources.push(driver_dir.join("SplitAudioDriver.cpp"));
+    sources.sort();
 
     let bundle_root = manifest_dir.join("resources/Splitwave.driver");
     let bundle_macos = bundle_root.join("Contents/MacOS");
@@ -182,11 +177,7 @@ fn build_virtual_driver() {
         std::fs::write(&plist_dst, &plist_bytes).expect("write Info.plist");
     }
 
-    let dylib_out = bundle_macos.join("Splitwave");
-
-    if dylib_out.exists() && !sources_newer_than(&sources, &dylib_out) {
-        return;
-    }
+    let dylib_out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("Splitwave.driver-bin");
 
     let mut cmd = Command::new("clang++");
     cmd.args([
@@ -216,17 +207,12 @@ fn build_virtual_driver() {
     if !status.success() {
         panic!("virtual driver build failed");
     }
-}
 
-fn sources_newer_than(sources: &[PathBuf], output: &PathBuf) -> bool {
-    let Ok(out_mtime) = output.metadata().and_then(|m| m.modified()) else {
-        return true;
-    };
-    sources.iter().any(|src| {
-        src.metadata()
-            .and_then(|m| m.modified())
-            .map_or(true, |mtime| mtime > out_mtime)
-    })
+    let bundle_binary = bundle_macos.join("Splitwave");
+    let binary_bytes = std::fs::read(&dylib_out).expect("read built virtual driver");
+    if std::fs::read(&bundle_binary).ok().as_deref() != Some(&binary_bytes) {
+        std::fs::copy(&dylib_out, &bundle_binary).expect("copy built virtual driver");
+    }
 }
 
 fn swift_target_for(cargo_triple: &str) -> String {
