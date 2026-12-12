@@ -29,12 +29,22 @@ struct WaveformState {
     buf: Box<[f32]>, // interleaved, len = frames * MAX_WAVEFORM_CHANNELS
     frames: usize,
     channels: usize,
-    write: usize,  // ring write head (== total % frames)
+    write: usize,  // ring write head, independent of the file's append offset
     total: u64,    // absolute frames written
     emit_pos: u64, // absolute frames already emitted via drain
 }
 
 impl WaveformState {
+    fn copy_latest(&self, frames: usize, out: &mut Vec<f32>) {
+        let ch = self.channels.max(1);
+        let start = (self.write + self.frames - frames) % self.frames;
+        let first = frames.min(self.frames - start);
+        out.clear();
+        out.reserve(frames * ch);
+        out.extend_from_slice(&self.buf[start * ch..(start + first) * ch]);
+        out.extend_from_slice(&self.buf[..(frames - first) * ch]);
+    }
+
     fn new(frames: usize) -> Self {
         Self {
             buf: vec![0.0_f32; frames * MAX_WAVEFORM_CHANNELS].into_boxed_slice(),
@@ -98,36 +108,26 @@ impl WaveformHandle {
     /// Returns the last `frames` frames as a chronologically ordered interleaved
     /// buffer plus its channel count. Called from the meter tick thread (non-RT);
     /// used by the spectrum node, which needs a full contiguous window.
-    pub fn snapshot(&self) -> (Vec<f32>, usize) {
+    pub fn snapshot_into(&self, out: &mut Vec<f32>) -> usize {
         let g = self.state.lock().unwrap();
-        let ch = g.channels.max(1);
-        let used = g.frames * ch;
-        let pos = g.write * ch;
-        let mut out = vec![0.0_f32; used];
-        let first_len = used - pos;
-        out[..first_len].copy_from_slice(&g.buf[pos..used]);
-        out[first_len..].copy_from_slice(&g.buf[..pos]);
-        (out, ch)
+        g.copy_latest(g.frames, out);
+        g.channels.max(1)
     }
 
     /// Returns the frames written since the previous call, in chronological
     /// order, plus the absolute frame index of the first sample. Scopes consume
     /// this delta (rather than the whole ring) so consecutive ticks neither
     /// overlap nor skip. Called from the meter tick thread (non-RT).
-    pub fn drain(&self) -> (u64, Vec<f32>, usize) {
+    pub fn drain_into(&self, out: &mut Vec<f32>) -> (u64, usize) {
         let mut g = self.state.lock().unwrap();
         let ch = g.channels.max(1);
         let avail = g.total.saturating_sub(g.emit_pos) as usize;
         let cap = g.frames;
         let n = avail.min(cap);
         let start = g.total - n as u64;
-        let mut out = vec![0.0_f32; n * ch];
-        for i in 0..n {
-            let slot = ((start + i as u64) % cap as u64) as usize;
-            out[i * ch..(i + 1) * ch].copy_from_slice(&g.buf[slot * ch..(slot + 1) * ch]);
-        }
+        g.copy_latest(n, out);
         g.emit_pos = g.total;
-        (start, out, ch)
+        (start, ch)
     }
 
     /// Ingests an interleaved block from a non-RT thread (the recorder worker).
@@ -199,7 +199,7 @@ impl WaveformEffect {
     }
 
     /// Spectrum nodes capture identically to the scope, just over a longer
-    /// contiguous window; the FFT runs in the UI.
+    /// contiguous window; the FFT runs on the meter thread.
     pub fn new_for(node_id: String, sample_rate: u32) -> (Self, WaveformHandle) {
         let handle = WaveformHandle::with_frames(node_id, sample_rate, SPECTRUM_FRAMES, true);
         (
@@ -221,5 +221,26 @@ impl Effect for WaveformEffect {
         if let Ok(mut g) = self.handle.state.try_lock() {
             write(&mut g, samples, frames);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WaveformHandle;
+
+    #[test]
+    fn append_offset_changes_timestamps_but_not_ring_slots() {
+        let scope = WaveformHandle::with_frames(String::new(), 48000, 3, false);
+        let mut out = Vec::new();
+        scope.push_interleaved(&[1., 2., 3., 4.], 2, 7);
+        assert_eq!(scope.drain_into(&mut out), (7, 2));
+        assert_eq!(out, [1., 2., 3., 4.]);
+        scope.push_interleaved(&[5., 6., 7., 8.], 2, 7);
+        assert_eq!(scope.drain_into(&mut out), (9, 2));
+        assert_eq!(out, [5., 6., 7., 8.]);
+        assert_eq!(scope.snapshot_into(&mut out), 2);
+        assert_eq!(out, [3., 4., 5., 6., 7., 8.]);
+        assert_eq!(scope.drain_into(&mut out), (11, 2));
+        assert!(out.is_empty());
     }
 }

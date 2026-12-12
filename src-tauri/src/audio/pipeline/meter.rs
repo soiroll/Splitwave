@@ -350,6 +350,7 @@ pub(super) fn spawn_meter_thread(
         .name("meter-tick".into())
         .spawn(move || {
             let mut spectrum_calc = SpectrumCalculator::new();
+            let mut interleaved = Vec::new();
             while !stop_thread.load(Ordering::SeqCst) {
                 thread::sleep(METER_TICK);
                 for m in &meters {
@@ -391,7 +392,7 @@ pub(super) fn spawn_meter_thread(
                 }
                 for s in &scopes {
                     if s.is_spectrum() {
-                        let (interleaved, ch) = s.snapshot();
+                        let ch = s.snapshot_into(&mut interleaved);
                         let bars = spectrum_calc.calculate_bars(&interleaved, ch, s.sample_rate);
                         let _ = app.emit(
                             SPECTRUM_EVENT,
@@ -405,7 +406,7 @@ pub(super) fn spawn_meter_thread(
                     }
 
                     // Scopes emit a delta since the last tick (waveform / recording)
-                    let (start, interleaved, ch) = s.drain();
+                    let (start, ch) = s.drain_into(&mut interleaved);
                     let frames = interleaved.len() / ch;
                     if frames == 0 {
                         continue;
